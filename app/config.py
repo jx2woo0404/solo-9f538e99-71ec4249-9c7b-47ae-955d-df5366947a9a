@@ -10,6 +10,10 @@ BLOCK_SIZE = 4096
 DISK_NAMES: tuple[str, str, str] = ("data0", "data1", "parity")
 DATA_DISKS: tuple[str, str] = ("data0", "data1")
 JOURNAL_NAME = "journal.img"
+REBUILD_STATE_NAME = "rebuild.state"
+# A rebuild batch may cover at most this many stripes, so a power loss
+# mid-rebuild never redoes more than one batch of 256 stripes.
+MAX_REBUILD_BATCH_STRIPES = 256
 
 _DISK_ALIASES = {
     "0": "data0",
@@ -88,12 +92,24 @@ class Settings:
     stripes: int = 16
     offline_disk: str | None = None
     fsync: bool = True
+    rebuild_batch_stripes: int = MAX_REBUILD_BATCH_STRIPES
+    rebuild_crash_after_batches: int | None = None
 
     def __post_init__(self) -> None:
         if self.stripes < 1:
             raise ValueError("STRIPES must be a positive integer")
         offline = normalize_disk(self.offline_disk, allow_parity=False)
         object.__setattr__(self, "offline_disk", offline)
+        if not 1 <= self.rebuild_batch_stripes <= MAX_REBUILD_BATCH_STRIPES:
+            raise ValueError(
+                "REBUILD_BATCH_STRIPES must be between 1 and "
+                f"{MAX_REBUILD_BATCH_STRIPES}"
+            )
+        if (
+            self.rebuild_crash_after_batches is not None
+            and self.rebuild_crash_after_batches < 1
+        ):
+            raise ValueError("REBUILD_CRASH_AFTER_BATCHES must be a positive integer")
 
     @property
     def block_size(self) -> int:
@@ -110,15 +126,24 @@ class Settings:
     def journal_path(self) -> Path:
         return Path(self.data_dir) / JOURNAL_NAME
 
+    @property
+    def rebuild_state_path(self) -> Path:
+        return Path(self.data_dir) / REBUILD_STATE_NAME
+
     @classmethod
     def from_env(cls) -> "Settings":
         data_dir = Path(os.environ.get("DATA_DIR", "./data")).resolve()
         stripes = int(os.environ.get("STRIPES", "16"))
         offline = os.environ.get("OFFLINE_DISK", "none")
         fsync = os.environ.get("FSYNC", "1").lower() not in {"0", "false", "no", "off"}
+        batch = int(os.environ.get("REBUILD_BATCH_STRIPES", str(MAX_REBUILD_BATCH_STRIPES)))
+        crash_raw = os.environ.get("REBUILD_CRASH_AFTER_BATCHES", "").strip()
+        crash_after = int(crash_raw) if crash_raw else None
         return cls(
             data_dir=data_dir,
             stripes=stripes,
             offline_disk=normalize_disk(offline, allow_parity=False),
             fsync=fsync,
+            rebuild_batch_stripes=batch,
+            rebuild_crash_after_batches=crash_after,
         )

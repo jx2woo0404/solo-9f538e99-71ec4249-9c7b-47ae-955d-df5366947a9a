@@ -7,7 +7,9 @@ It creates a throwaway data directory, starts the service, writes confirmed
 data, crashes mid-write (data blocks landed, parity stale), kills the process,
 restarts with a data disk offline, checks the reconstructed view and read-only
 mode, restarts twice more to prove idempotence, then restarts healthy and
-verifies the array — printing every assertion along the way.
+verifies the array — printing every assertion along the way.  A final phase
+swaps a disk, kills the rebuild mid-flight, and proves the restart resumes
+from the checkpoint instead of reporting healthy on a half-zeroed disk.
 
 For the Docker variant, follow the same steps by hand in ``/docs`` or use
 ``docker compose up`` with ``OFFLINE_DISK``; see README.
@@ -31,9 +33,16 @@ BLOCK = 4096
 
 
 class Server:
-    def __init__(self, data_dir: Path, *, offline: str = "none") -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        offline: str = "none",
+        extra_env: dict[str, str] | None = None,
+    ) -> None:
         self.data_dir = data_dir
         self.offline = offline
+        self.extra_env = extra_env or {}
         self.process: subprocess.Popen | None = None
         self.port = self._free_port()
 
@@ -52,6 +61,7 @@ class Server:
             FSYNC="1",
             PYTHONPATH=str(ROOT),
         )
+        env.update(self.extra_env)
         self.process = subprocess.Popen(
             [
                 sys.executable,
@@ -209,6 +219,48 @@ def main() -> None:
             ok(status["last_recovery"]["recovered"], "recovery reported")
             ok(srv.get("/api/verify")[1]["consistent"], "array verifies")
             ok(srv.snapshot() == degraded_view, "final bytes match the degraded view")
+            pre_swap = srv.snapshot()
+
+        print("\nphase 5: disk swap, rebuild interrupted, then resumed")
+        (data_dir / "data1.img").unlink()
+        ok(not (data_dir / "data1.img").exists(), "data1.img removed (disk swapped)")
+        # 4 stripes / 2 per batch = 2 batches; kill the process after the
+        # first checkpointed batch to simulate a power loss mid-rebuild.
+        died = False
+        try:
+            with Server(
+                data_dir,
+                extra_env={
+                    "REBUILD_BATCH_STRIPES": "2",
+                    "REBUILD_CRASH_AFTER_BATCHES": "1",
+                },
+            ):
+                pass
+        except RuntimeError:
+            died = True
+        ok(died, "rebuild process stopped mid-rebuild (simulated power loss)")
+        ok((data_dir / "rebuild.state").exists(), "rebuild checkpoint persisted")
+        partial = (data_dir / "data1.img").read_bytes()
+        ok(
+            partial[2 * BLOCK :] == bytes(2 * BLOCK),
+            "stripes past the checkpoint are still zeros",
+        )
+        with Server(data_dir) as srv:
+            status = srv.get("/api/status")[1]
+            ok(status["mode"] == "healthy", "healthy only after rebuild finished")
+            ok(status["writable"] is True, "writes open after rebuild")
+            rebuild = status["rebuild"]
+            ok(
+                rebuild["target"] == "data1" and rebuild["resumed_from"] == 2,
+                "rebuild resumed from the checkpoint",
+            )
+            ok(status["rebuilt_disks"] == ["data1"], "rebuilt disk reported")
+            ok(srv.get("/api/verify")[1]["consistent"], "array verifies after swap")
+            ok(srv.snapshot() == pre_swap, "replacement matches pre-swap bytes")
+        ok(
+            not (data_dir / "rebuild.state").exists(),
+            "checkpoint removed once the rebuild completed",
+        )
 
     print("\nall drill phases passed")
 

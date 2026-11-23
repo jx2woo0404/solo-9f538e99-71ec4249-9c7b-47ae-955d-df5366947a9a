@@ -35,9 +35,11 @@ from .errors import (
     InvalidConfiguration,
     ServiceCrashed,
     SimulatedPowerLoss,
+    SimulatedRebuildCrash,
     VolumeCorrupt,
 )
 from .journal import Journal, JournalRecord, new_record
+from .rebuild import RebuildTracker
 
 ZERO_BLOCK = bytes(BLOCK_SIZE)
 POWER_LOSS_SCENARIOS = ("none", "data", "data0", "data1", "parity", "neither", "both")
@@ -51,6 +53,16 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def rebuild_sources(target: str) -> tuple[str, str]:
+    """The two disks a missing ``target`` is rebuilt from (XOR of both)."""
+
+    if target == "parity":
+        return DATA_DISKS
+    if target == "data0":
+        return ("data1", "parity")
+    return ("data0", "parity")
+
+
 class XorArray:
     """A tiny XOR array with a single-slot, crash-safe redo journal."""
 
@@ -58,10 +70,14 @@ class XorArray:
         self.settings = settings
         self.offline = settings.offline_disk
         self.journal = Journal(settings.journal_path, fsync=settings.fsync)
+        self.tracker = RebuildTracker(settings.rebuild_state_path, fsync=settings.fsync)
         self._lock = threading.RLock()
         self.crashed = False
         self.last_recovery: dict[str, Any] | None = None
         self.rebuilt_disks: list[str] = []
+        self.rebuild_report: dict[str, Any] | None = None
+        self._rebuild_target: str | None = None
+        self._rebuild_confirmed = 0
         # Validate the journal *before* touching any disk image: a corrupt
         # intent must abort startup rather than trigger a rebuild/roll-forward.
         self._pending: JournalRecord | None = self.journal.load_pending()
@@ -73,9 +89,14 @@ class XorArray:
                     "stripes": settings.stripes,
                 },
             )
-        self._ensure_disks()
         self._seq = 0
-        self._recover()
+        # Startup runs three ordered phases: plan the disks (and notice any
+        # unfinished rebuild), roll the journal forward onto every complete
+        # disk, then resume/finish the replacement-disk rebuild.  The array
+        # only becomes healthy and writable once all three phases are done.
+        self._plan_disks()
+        self._replay_journal()
+        self._finish_rebuild()
 
     # ------------------------------------------------------------------ setup
 
@@ -83,22 +104,28 @@ class XorArray:
     def path(self) -> Path:
         return Path(self.settings.data_dir)
 
-    def _ensure_disks(self) -> None:
-        """Create, validate or rebuild the backing files.
+    def _plan_disks(self) -> None:
+        """Validate the images and decide whether a rebuild must (re)start.
 
         A disk named on the command line as offline is never created or
-        touched, so a genuinely absent disk can be simulated.  When the array
-        starts healthy and exactly one image is missing, that image is rebuilt
-        from the other two (``missing = other XOR parity``), which is the normal
-        path after a replacement disk is inserted.
+        touched, so a genuinely absent disk can be simulated.  A rebuild is
+        needed when exactly one image is missing (fresh disk swap) or when a
+        previous rebuild left a checkpoint behind (interrupted rebuild); in
+        both cases the rebuild itself happens later, in ``_finish_rebuild``,
+        after the journal has been rolled onto the surviving disks.
         """
 
         self.path.mkdir(parents=True, exist_ok=True)
         expected = self.settings.capacity_bytes
         paths = {name: self.settings.disk_path(name) for name in DISK_NAMES}
         existing = {name: path.exists() for name, path in paths.items()}
+        state = self.tracker.load()
 
         if not any(existing.values()):
+            # Brand-new array (or every image was removed): a leftover
+            # checkpoint is meaningless without its source disks.
+            if state is not None or self.tracker.exists():
+                self.tracker.discard()
             for name in DISK_NAMES:
                 if name == self.offline:
                     continue
@@ -122,8 +149,20 @@ class XorArray:
                 )
 
         missing = [name for name, present in existing.items() if not present]
-        if not missing:
-            return
+
+        if state is None and self.tracker.exists():
+            # The checkpoint file is undecodable.  With exactly one image
+            # missing the intent is still unambiguous; otherwise refuse to
+            # guess which disk is incomplete.
+            if self.offline is None and len(missing) == 1:
+                self.tracker.discard()
+            else:
+                raise VolumeCorrupt(
+                    "rebuild checkpoint is corrupt and the incomplete disk "
+                    "cannot be identified",
+                    detail={"missing": missing, "offline_disk": self.offline},
+                )
+
         if self.offline is not None:
             unexpected = [name for name in missing if name != self.offline]
             if unexpected:
@@ -131,6 +170,43 @@ class XorArray:
                     "cannot start: disk images are missing while another disk is offline",
                     detail={"missing": missing, "offline_disk": self.offline},
                 )
+            if state is not None and state.target != self.offline:
+                # The half-rebuilt disk would have to serve reads while a
+                # source disk is offline: two disks are effectively down.
+                raise VolumeCorrupt(
+                    "an unfinished rebuild cannot continue while another disk "
+                    "is offline",
+                    detail={
+                        "rebuild_target": state.target,
+                        "offline_disk": self.offline,
+                    },
+                )
+            # Degraded start: never touch the offline disk.  A checkpoint for
+            # the offline disk itself is left in place for a later healthy
+            # start to resume.
+            return
+
+        if state is not None:
+            target = state.target
+            others = [name for name in missing if name != target]
+            if others:
+                raise VolumeCorrupt(
+                    "cannot finish the rebuild: a source disk image is missing",
+                    detail={"missing": others, "rebuild_target": target},
+                )
+            if target in missing or state.stripes != self.settings.stripes:
+                # The replacement vanished again (or the capacity changed):
+                # its confirmed batches are gone, so start the rebuild over.
+                self.tracker.begin(target, self.settings.stripes)
+                self._create_disk(target, expected)
+                confirmed = 0
+            else:
+                confirmed = state.confirmed
+            self._rebuild_target = target
+            self._rebuild_confirmed = confirmed
+            return
+
+        if not missing:
             return
         if len(missing) != 1:
             raise VolumeCorrupt(
@@ -139,15 +215,14 @@ class XorArray:
             )
 
         target = missing[0]
-        if target == "parity":
-            source_a, source_b = DATA_DISKS
-        elif target == "data0":
-            source_a, source_b = "data1", "parity"
-        else:
-            source_a, source_b = "data0", "parity"
+        # Record the rebuild intent *before* creating the image: a crash must
+        # never leave a zeros-filled image indistinguishable from a complete
+        # disk (which is exactly what made interrupted rebuilds report
+        # healthy while serving zero blocks).
+        self.tracker.begin(target, self.settings.stripes)
         self._create_disk(target, expected)
-        self._rebuild_disk(target, source_a, source_b)
-        self.rebuilt_disks.append(target)
+        self._rebuild_target = target
+        self._rebuild_confirmed = 0
 
     def _create_disk(self, name: str, expected: int) -> None:
         target = self.settings.disk_path(name)
@@ -165,41 +240,40 @@ class XorArray:
             finally:
                 os.close(dir_fd)
 
-    def _rebuild_disk(self, target: str, source_a: str, source_b: str) -> None:
-        for index in range(self.settings.stripes):
-            rebuilt = xor_blocks(self._read_raw(source_a, index), self._read_raw(source_b, index))
-            self._write_raw(target, index, rebuilt)
+    def _replay_journal(self) -> None:
+        """Roll a pending journal record forward onto every *complete* disk.
 
-    def _recover(self) -> None:
-        """Replay a pending journal record, tolerating a missing data disk.
-
-        When a data disk is configured offline we still commit the stripe to
-        every online disk (including parity).  The journal is intentionally
-        *not* cleared in that case, so a later restart without the offline flag
-        can finish the job.  Repeated restarts with the same offline disk are
-        idempotent: they rewrite identical bytes and leave the journal as is.
+        The rebuild target (like a disk configured offline) is skipped: it
+        receives the journaled bytes through the rebuild itself, because the
+        rebuild runs after this replay and therefore reads already-replayed
+        sources.  The intent is cleared only once every disk carries it, so
+        an unfinished rebuild — like an offline disk — keeps the journal.
+        Replays are idempotent, so repeated restarts converge to the same
+        bytes.
         """
 
         header, _state = self.journal.read_header()
         self._seq = header.seq if header is not None else 0
         record = self._pending
-        self._pending = None
         if record is None:
             return
 
+        skip = {name for name in (self.offline, self._rebuild_target) if name}
         applied: list[str] = []
-        if self.offline != "data0":
+        if "data0" not in skip:
             self._write_raw("data0", record.stripe, record.data0)
             applied.append("data0")
-        if self.offline != "data1":
+        if "data1" not in skip:
             self._write_raw("data1", record.stripe, record.data1)
             applied.append("data1")
-        self._write_raw("parity", record.stripe, record.parity)
-        applied.append("parity")
+        if "parity" not in skip:
+            self._write_raw("parity", record.stripe, record.parity)
+            applied.append("parity")
 
-        cleared = self.offline is None
+        cleared = self.offline is None and self._rebuild_target is None
         if cleared:
             self.journal.clear(record.seq)
+            self._pending = None
         self._seq = record.seq
         self.last_recovery = {
             "recovered": True,
@@ -208,10 +282,71 @@ class XorArray:
             "applied_to": applied,
             "journal_cleared": cleared,
             "pending_offline_disk": self.offline,
+            "awaiting_rebuild": self._rebuild_target,
             "data0_sha256": sha256_hex(record.data0),
             "data1_sha256": sha256_hex(record.data1),
             "parity_sha256": sha256_hex(record.parity),
         }
+
+    def _finish_rebuild(self) -> None:
+        """Resume the replacement-disk rebuild from its checkpoint.
+
+        Stripes are rebuilt in batches of at most
+        ``Settings.rebuild_batch_stripes`` (256 by default).  Every block
+        write is fsynced, so once a batch's checkpoint is durable the batch
+        never has to be redone; a power loss redoes at most the one batch
+        that was in flight.  Only after the final batch is durable is the
+        checkpoint file removed and a retained journal intent cleared — the
+        replacement disk then carries every confirmed byte, including the
+        journaled stripe.
+        """
+
+        target = self._rebuild_target
+        if target is None:
+            return
+        source_a, source_b = rebuild_sources(target)
+        stripes = self.settings.stripes
+        batch = self.settings.rebuild_batch_stripes
+        confirmed = self._rebuild_confirmed
+        batches = 0
+        for start in range(confirmed, stripes, batch):
+            end = min(start + batch, stripes)
+            for index in range(start, end):
+                rebuilt = xor_blocks(
+                    self._read_raw(source_a, index), self._read_raw(source_b, index)
+                )
+                self._write_raw(target, index, rebuilt)
+            self.tracker.advance(end)
+            batches += 1
+            if self.settings.rebuild_crash_after_batches == batches:
+                # Drill knob: simulate a power loss right after a checkpoint.
+                raise SimulatedRebuildCrash(
+                    f"simulated power loss while rebuilding {target} after "
+                    f"{batches} checkpointed batch(es); restart to resume"
+                )
+        self.tracker.discard()
+        self.rebuilt_disks.append(target)
+        self.rebuild_report = {
+            "target": target,
+            "stripes": stripes,
+            "batch_stripes": batch,
+            "resumed_from": confirmed,
+            "batches": batches,
+            "completed": True,
+        }
+        if self._pending is not None:
+            # The journaled stripe reached the replacement through the
+            # rebuild (its sources were replayed first), so the intent is now
+            # durable on all three disks and can finally be cleared.
+            self.journal.clear(self._pending.seq)
+            self._pending = None
+            if self.last_recovery is not None:
+                self.last_recovery["journal_cleared"] = True
+                self.last_recovery["applied_to"] = [
+                    *self.last_recovery["applied_to"],
+                    target,
+                ]
+                self.last_recovery["awaiting_rebuild"] = None
 
     # ----------------------------------------------------------------- state
 
@@ -509,6 +644,7 @@ class XorArray:
                 "journal": journal_info,
                 "last_recovery": self.last_recovery,
                 "rebuilt_disks": list(self.rebuilt_disks),
+                "rebuild": self.rebuild_report,
             }
 
     def journal_info(self) -> dict[str, Any]:

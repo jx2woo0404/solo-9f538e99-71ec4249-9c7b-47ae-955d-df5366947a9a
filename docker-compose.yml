@@ -10,6 +10,12 @@ services:
       # Set to data0 or data1 to restart with that data disk offline.
       OFFLINE_DISK: "${OFFLINE_DISK:-none}"
       FSYNC: "${FSYNC:-1}"
+      # Stripes rebuilt per checkpointed batch when a swapped disk is
+      # rebuilt (at most 256; a crash redoes at most one batch).
+      REBUILD_BATCH_STRIPES: "${REBUILD_BATCH_STRIPES:-256}"
+      # Drill knob: simulate a power loss after N checkpointed rebuild
+      # batches. Leave empty for normal operation.
+      REBUILD_CRASH_AFTER_BATCHES: "${REBUILD_CRASH_AFTER_BATCHES:-}"
     volumes:
       # Named volume keeps the three disk images and the journal across
       # `docker compose down && docker compose up`.

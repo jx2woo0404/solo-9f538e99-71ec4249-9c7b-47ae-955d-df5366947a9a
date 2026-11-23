@@ -53,3 +53,13 @@ class SimulatedPowerLoss(ArrayError):
 class VolumeCorrupt(ArrayError):
     status_code = 500
     code = "volume_corrupt"
+
+
+class SimulatedRebuildCrash(Exception):
+    """Drill knob: raised to simulate a power loss in the middle of a rebuild.
+
+    Triggered by ``REBUILD_CRASH_AFTER_BATCHES`` after that many rebuild
+    batches have been checkpointed.  It is raised during startup (before the
+    service accepts requests), so it never maps to an HTTP response; the
+    process simply fails to come up, exactly like a real power loss.
+    """
